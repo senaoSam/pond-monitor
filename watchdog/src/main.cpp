@@ -60,10 +60,10 @@ static const char *BENCH_SSID = "Wang3697";
 static const char *DEVICE_NAME = "home-watchdog";
 // "w" since w55; "b" (b54 and earlier) dated from when this was board B, and
 // B is now a pond. FW_VERSION_CODE carried on from 54 regardless.
-static const char *FW_VERSION = "w66-2026.11.15";
+static const char *FW_VERSION = "w67-2026.12.01";
 // Monotonic; RTDB /firmware/watchdog/version is compared against this to
 // decide whether a pull-based update is due. Bump on every release.
-static const uint32_t FW_VERSION_CODE = 66;
+static const uint32_t FW_VERSION_CODE = 67;
 
 // Two timed samples of the same 8-byte raw flash read, one from a global
 // constructor (before initArduino() runs psramInit()) and one from the top of
@@ -969,24 +969,31 @@ static const uint32_t AIR_DIAL_TIMEOUT_MS = 90UL * 1000;
 static const uint32_t AIR_DIAL_GAP_MS = 5000;
 static const int RING_S = 25;
 
-// The phone rings together with this Discord notification of an episode --
-// the second -- if none has been ticked: notifications go out at 0 and 5
-// minutes after a node went stale, so the call lands ~10 minutes after the
-// supply actually failed. With the third (+10) until w61, and the fourth
+// The phone rings this long after a node went stale if nothing has been
+// ticked. The first notification goes out at the first check after the node
+// went stale -- within a minute of it -- so the call comes at the check after
+// that: a minute after the message, ~6-7 minutes after the supply failed.
+// Since w67, at the user's request; before, it rang with the second
+// notification (+5 min, w61), the third (+10) before that, and the fourth
 // before b49. Keyed to time rather than to how many posts succeeded, so a
 // Discord outage cannot hold the phone back.
+//
+// The cost is that an outage of 7-10 minutes -- mostly a node's upload
+// failing for a few minutes rather than its supply -- now rings too: 24 of
+// the 113 outages in the 30 days before w67 would have.
 //
 // The episode starts when the node went stale -- its last beat plus the stale
 // limit -- not when this board noticed. Since b53: before, a watchdog that was
 // itself down (or rebooting, which a sagging supply made it do every few
-// minutes) restarted the ten minutes from whenever it got back, and a supply
-// that failed while it was down rang 30 minutes late instead of at once.
-static const int NOTIFIES_BEFORE_CALL = 2;
+// minutes) restarted the wait from whenever it got back, and a supply that
+// failed while it was down rang 30 minutes late instead of at once. The same
+// holds for a watchdog that finds a node already stale over a minute: the
+// first message and the first call go out in the same check.
+static const uint32_t FIRST_CALL_S = 60;
 
-// When an episode's first call is due: the moment its NOTIFIES_BEFORE_CALL-th
-// notification is.
+// When an episode's first call is due.
 static time_t callDueAt(time_t episodeAt) {
-  return episodeAt + (NOTIFIES_BEFORE_CALL - 1) * RENOTIFY_S;
+  return episodeAt + FIRST_CALL_S;
 }
 // After the first, a round every CALL_REPEAT_S -- counted from the start of
 // the last one, a round still dialing when the next is due finishing first --
@@ -1731,7 +1738,7 @@ static bool alertsRestore() {
 //   • 文安1池(文安) A01（打氣機）最後回報 14:32，已中斷 9 分鐘
 //   ...
 //   ⚠️ 魚塭 A 全部 10 片都失聯 → 比較可能是網路問題
-//   10 分鐘內沒人確認會撥電話
+//   1 分鐘內沒人確認會撥電話
 //   點 ✅ 回報已知悉（靜音 60 分鐘）
 static String alertText(int b, time_t now) {
   const Batch &B = batches[b];
@@ -1900,8 +1907,9 @@ static void driveBatches(time_t now) {
     // Before the phone: on a fixed timetable from the episode start -- 0, 5,
     // 10 minutes -- not RENOTIFY_S after the previous post. Checks run once a
     // minute, so pacing off the last post let each one slip by up to a check
-    // and the third landed a minute or two after the phone, which is due at
-    // 10 minutes.
+    // and the third landed a minute or two after the phone, which was due at
+    // 10 minutes then. With the phone at FIRST_CALL_S (w67) only the first
+    // post comes before it.
     //
     // Once the phone has started: one post per round, in the same check, so
     // whoever the ringing wakes finds a fresh message at the top to tick. On
