@@ -53,8 +53,13 @@ alerts/pond-site/
 outages/A01/
     <start>: { start, end, dur, active,              # 共用
                cause, detail, reset, rssi, fw,       # 心跳板自己寫
+               heap, maxBlock, bssid, stage,         # h12 起：第一次失敗當下
+               tcpMs, tlsErr, fails, rejoins, fixedBy,
                detectedAt, reason }                  # watchdog 寫
                                           # 每次停跳一筆，不覆寫，給統計用
+blips/A01/
+    <start>: { 同上，但沒有 active / watchdog 欄位 }  # h12 起：連續失敗 ≥2 次、
+                                          # 但不到 5 分鐘的短斷線
 ```
 
 每次停跳一筆。key 和 `start` 都是停跳前最後一次成功的心跳（unix 秒，也就是
@@ -77,9 +82,25 @@ outages/A01/
 | `reboot` | 自己重開（更新等） | |
 | `wifi` | 板子有電，WiFi 斷了 | 斷線原因，例如「收不到基地台訊號 (200)」 |
 | `internet` | WiFi 在，DNS 查不到（魚塭對外網路斷） | |
-| `cloud` | 網路在，RTDB 拒絕或逾時 | HTTP 錯誤 |
+| `cloud` | 網路在，RTDB 拒絕或逾時 | h12 起：斷在哪一步，例如「TCP 沒回應 (PUT -1)」；之前是 HTTP 錯誤 |
 
 `reset` 是停跳期間第一次重開機的原因；`rssi` 是停跳前最後的訊號強度。
+
+h12 起，板子沒重開、跑著跑著送不出去時，多記這些（用來分辨是板子自己還是網路）：
+
+| 欄位 | 意思 |
+|---|---|
+| `heap` / `maxBlock` | 第一次失敗時的可用記憶體 / 最大連續區塊；TLS 交握要一大塊，開機久了可能碎掉 |
+| `bssid` | 連的是哪一台基地台（`20260501` 有兩台同名） |
+| `stage` | `cloud` 時斷在哪：`tcp` 連 TCP 都不通、`tls` TCP 通但交握失敗、`http` 連上但請求失敗 |
+| `tcpMs` | 自己再試一次純 TCP 花多久：幾毫秒就失敗＝板子沒 socket 或被拒；約 5000＝封包沒回應 |
+| `tlsErr` | mbedtls 錯誤碼；`-0x0001` 是連線失敗或 15 秒交握上限用完 |
+| `fails` / `rejoins` | 連續失敗幾次 / 中途重連 WiFi 幾次 |
+| `fixedBy` | `rejoin`：重連後立刻重送就成功——問題在板子到路由器那段 |
+
+**連續失敗 3 次、WiFi 還連著時，板子會主動斷開重連 WiFi**，拿到新位址後立刻重送，
+之後每再失敗 3 次重來一次。有效的話整段斷線約 3 分鐘，在 watchdog 5 分鐘門檻內，
+不會發通知也不會撥電話——所以這類事件只會出現在 `blips/`，不在 `outages/`。
 
 網站：次數 = 子節點數；`active:true` 表示還沒恢復（已停 = 現在 − start）；
 沒有 `cause` 的是 watchdog 單方面的紀錄（板子還沒回來，或不是心跳板，

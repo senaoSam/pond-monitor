@@ -15,6 +15,7 @@
 //   /devices/<id>/meta     {name, role, group, interval, mac, ...}   per boot
 //   /incidents/<id>/<ts>   how the previous run ended, when it is worth saying
 //   /outages/<id>/<start>  every stretch the heartbeat stopped, and why
+//   /blips/<id>/<start>    the shorter failure runs, too brief to be outages
 //
 // Built with flash_mode dio and a 4MB partition table on purpose: one
 // watchdog board misread flash under qio (see the handoff), and checking
@@ -44,10 +45,10 @@ static void siteWifiWaitTick();
 
 // ---- configuration ----------------------------------------------------
 static const char *FW_GROUP = "heartbeat";
-static const char *FW_VERSION = "h11-2026.11.15";
+static const char *FW_VERSION = "h12-2026.12.20";
 // Monotonic; /firmware/<group>/version is compared against this. Bump on
 // every release.
-static const uint32_t FW_VERSION_CODE = 11;
+static const uint32_t FW_VERSION_CODE = 12;
 
 // The onboard RGB. GPIO48 on the DevKitC-1 v1.0 layout these boards follow;
 // v1.1 boards moved it to GPIO38, so a dark LED on a new batch means look here
@@ -82,11 +83,23 @@ static const uint32_t WIFI_BOOT_ATTEMPTS = 4;
 // rebooting and walking it until a network answers.
 static const uint32_t WIFI_LOST_REBOOT_MS = 60UL * 60 * 1000;
 
+// Beats that may fail in a row, with WiFi still associated, before the board
+// leaves and rejoins the network and tries again at once; then again after
+// every further run of this many. Three keeps a rejoin that works inside the
+// watchdog's five-interval limit, so it ends the run before anyone is called.
+// A01 lost 6-7 beats at a time on 12-20 at -41 dBm while A02, on the same
+// network, did not: a rejoin that ends such a run says the fault was in the
+// link to the router, one that does not points at the board or beyond.
+static const uint32_t REJOIN_AFTER_FAILS = 3;
+static const uint32_t REJOIN_WAIT_MS = 20000;
+
 // ---- state ------------------------------------------------------------
 static WebServer server(80);
 static Identity me;
 static uint32_t publishOk = 0, publishFail = 0;
 static String lastError = "none";
+static int lastHttpCode = 0;  // HTTPClient's code; -1 is "could not connect"
+static int lastTlsErr = 0;    // mbedtls code; -1 is TCP or handshake timeout
 static bool lastCycleOk = false;
 
 static String logBuf;
@@ -171,7 +184,12 @@ static bool rtdb(const char *method, const String &path, const String &body) {
   http.setTimeout(10000);
   int code = http.sendRequest(method, body);
   bool ok = code == 200;
-  if (!ok) lastError = String(method) + " " + String(code);
+  lastHttpCode = code;
+  if (!ok) {
+    lastError = String(method) + " " + String(code);
+    char buf[64];
+    lastTlsErr = client.lastError(buf, sizeof(buf));
+  }
   http.end();
   return ok;
 }
@@ -297,7 +315,11 @@ static void incidentReport() {
 //
 // Only gaps the watchdog would alert on count: the ponds restart their
 // supplies on a schedule, and those short, expected gaps would bury the real
-// outages in the statistics.
+// outages in the statistics. The shorter runs of failed beats on a board that
+// stayed up go to /blips/<id>/<start> instead, in the same shape: they are
+// most of what a rejoin ends, and they were invisible before h12 -- the
+// outages that did show piled up just above the limit, the tail of something
+// mostly shorter.
 //
 // Held in NVS from the moment it opens, because the outage is often a power
 // cut that ends this run. One write when it opens, one when it closes.
@@ -309,23 +331,58 @@ static void incidentReport() {
 //           wifi      the board stayed up, WiFi dropped
 //           internet  WiFi up, but no name lookup: the pond's uplink
 //           cloud     internet up, RTDB refused or timed out
+//
+// For a failure seen while running, also what the board saw at the first
+// failed beat -- enough to tell the board's own state from the network's:
+//   heap, maxBlock  free heap and its largest block; a TLS handshake needs
+//                   a large one, and a long uptime can fragment it away
+//   bssid           which access point: two share the name 20260501
+//   stage           where the connection broke, when DNS answered:
+//                     tcp   no TCP to RTDB either; tcpMs says how fast it
+//                           failed -- at once is the board out of sockets
+//                           or a refusal, the full wait is packets lost
+//                     tls   TCP fine, the TLS handshake failed; tlsErr is
+//                           mbedtls's code (-1: the 15s cap ran out)
+//                     http  connected, the request itself failed
+// and at its end:
+//   fails     beats lost in a row       rejoins  WiFi rejoins along the way
+//   fixedBy   "rejoin" when the beat right after a rejoin got through
 // The watchdog's STALE_MULTIPLE: it alerts once a node has been silent for
 // more than this many of its intervals.
 static const uint32_t OUTAGE_MIN_S = 5 * (PUBLISH_INTERVAL_MS / 1000);
+
+// A single lost beat is routine; two in a row is worth a blip record.
+static const uint32_t BLIP_MIN_FAILS = 2;
+
+// The plain-TCP probe that tells a TCP failure from a TLS one.
+static const int32_t TCP_PROBE_MS = 5000;
 
 static bool outagePending = false;
 static String outageCause;          // mirrors NVS "oc" while pending
 static uint32_t lastBeatTs = 0;     // ts of the last beat that got through
 static int lastBeatRssi = 0;
 
+// The current run of failed beats, on this boot. Cleared once the run is
+// recorded, not at the beat that ends it, so a record whose upload fails keeps
+// its counts for the retry.
+static uint32_t failStreak = 0;
+static uint32_t streakRejoins = 0;
+static bool rejoinJustDone = false;   // the next beat follows a rejoin
+static bool fixedByRejoin = false;
+
 // Set from the WiFi event task. Only the first drop after a connection counts:
 // the reconnect attempts that follow report their own, less telling reasons.
 static volatile bool wifiWasUp = false;
 static volatile uint8_t wifiDropReason = 0;
+static volatile uint32_t wifiGotIpCount = 0;  // a rejoin waits for this to move
 
 static void wifiEventsBegin() {
-  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t) { wifiWasUp = true; },
-               ARDUINO_EVENT_WIFI_STA_GOT_IP);
+  WiFi.onEvent(
+      [](WiFiEvent_t, WiFiEventInfo_t) {
+        wifiWasUp = true;
+        wifiGotIpCount++;
+      },
+      ARDUINO_EVENT_WIFI_STA_GOT_IP);
   WiFi.onEvent(
       [](WiFiEvent_t, WiFiEventInfo_t info) {
         if (!wifiWasUp) return;
@@ -358,8 +415,10 @@ static const char *causeFromReset(const char *reset) {
 
 // Opens a record, or -- if one is already open -- refines a cause that only
 // said "reboot": a restart followed by a failed network is a network outage.
+// extra is ready-made JSON members (",\"heap\":..."), carried as they are.
 static void outageOpen(uint32_t start, const String &cause,
-                       const String &detail, const char *reset, int rssi) {
+                       const String &detail, const char *reset, int rssi,
+                       const String &extra = "") {
   if (outagePending && outageCause != "reboot") return;
   if (!outagePending && start < 1600000000) return;  // no beat to start from
   incPrefs.begin("inc", false);
@@ -370,6 +429,7 @@ static void outageOpen(uint32_t start, const String &cause,
   }
   incPrefs.putString("oc", cause);
   incPrefs.putString("od", detail);
+  incPrefs.putString("ox", extra);
   incPrefs.end();
   outagePending = true;
   outageCause = cause;
@@ -393,30 +453,117 @@ static void outageAtBoot() {
     outageOpen(prevRun.lastBeat, causeFromReset(reset), "", reset, 0);
 }
 
-// A beat just failed while the board is running. Works out which link broke.
+static String tlsErrHex(int e) {
+  char b[16];
+  snprintf(b, sizeof(b), "-0x%04X", (unsigned)(-e));
+  return b;
+}
+
+// A "cloud" failure (DNS answered) narrowed to where the connection broke.
+// HTTPClient reports -1 both for TCP failing and for the TLS handshake failing
+// or running out its time, so a TCP connection of our own, without TLS, to the
+// same address tells the two apart. It runs after the fact, which for a fault
+// that lasts minutes is close enough.
+static void cloudStage(const IPAddress &ip, String &detail, String &extra) {
+  String stage;
+  if (lastHttpCode != HTTPC_ERROR_CONNECTION_REFUSED) {
+    stage = "http";
+    detail = lastError;
+  } else if (lastTlsErr < -1) {
+    stage = "tls";
+    detail = "TLS 錯誤 " + tlsErrHex(lastTlsErr) + " (" + lastError + ")";
+    extra += ",\"tlsErr\":\"" + tlsErrHex(lastTlsErr) + "\"";
+  } else {
+    WiFiClient probe;
+    uint32_t t0 = millis();
+    bool tcpOk = probe.connect(ip, 443, TCP_PROBE_MS);
+    uint32_t ms = millis() - t0;
+    probe.stop();
+    extra += ",\"tcpMs\":" + String(ms);
+    if (tcpOk) {
+      stage = "tls";
+      detail = "TLS 交握失敗 (" + lastError + ")";
+      if (lastTlsErr) extra += ",\"tlsErr\":\"" + tlsErrHex(lastTlsErr) + "\"";
+    } else {
+      stage = "tcp";
+      detail = String(ms < 1000 ? "TCP 立即失敗" : "TCP 沒回應") + " (" +
+               lastError + ")";
+    }
+  }
+  extra += ",\"stage\":\"" + stage + "\"";
+}
+
+// A beat just failed while the board is running. Works out which link broke,
+// and notes what the board itself looked like at that moment.
 static void outageOnFailure() {
   if (outagePending && outageCause != "reboot") return;
   String cause, detail;
+  String extra = ",\"heap\":" + String(ESP.getFreeHeap()) +
+                 ",\"maxBlock\":" + String(ESP.getMaxAllocHeap());
   if (WiFi.status() != WL_CONNECTED) {
     cause = "wifi";
     detail = wifiDropName(wifiDropReason);
   } else {
+    extra += ",\"bssid\":\"" + WiFi.BSSIDstr() + "\"";
     IPAddress ip;
     if (!WiFi.hostByName(RTDB_HOST, ip)) {
       cause = "internet";
       detail = "DNS 查詢失敗";
     } else {
       cause = "cloud";
-      detail = lastError;
+      cloudStage(ip, detail, extra);
     }
   }
-  outageOpen(lastBeatTs, cause, detail, nullptr, lastBeatRssi);
+  outageOpen(lastBeatTs, cause, detail, nullptr, lastBeatRssi, extra);
+}
+
+// Leaves the network and joins it again: a fresh association, DHCP and ARP,
+// without the minutes a reboot costs. Waits for a new address, so the beat
+// retried straight after it is a fair test of whether the rejoin helped.
+//
+// disconnect() then begin() is what the core itself does to reconnect. A
+// leave of our own (reason 8) is the one drop the core never follows with a
+// reconnect, so if this attempt gets nowhere, it is kicked once more here;
+// any refusal after that is one the core does retry, and rebootIfWifiLost
+// stays the backstop.
+static void wifiRejoin() {
+  streakRejoins++;
+  logLine("rejoin #%lu after %lu failed beats (%s, %d dBm)",
+          (unsigned long)streakRejoins, (unsigned long)failStreak,
+          WiFi.BSSIDstr().c_str(), WiFi.RSSI());
+  uint32_t ipCount = wifiGotIpCount;
+  WiFi.disconnect();
+  WiFi.begin();
+  uint32_t t0 = millis();
+  while (wifiGotIpCount == ipCount && millis() - t0 < REJOIN_WAIT_MS) {
+    esp_task_wdt_reset();
+    delay(100);
+  }
+  if (wifiGotIpCount == ipCount) {
+    logLine("rejoin: no address after %lus", (unsigned long)(REJOIN_WAIT_MS / 1000));
+    if (WiFi.status() != WL_CONNECTED) WiFi.begin();
+    return;
+  }
+  rejoinJustDone = true;
+  logLine("rejoin: back in %lums on %s, %d dBm", (unsigned long)(millis() - t0),
+          WiFi.BSSIDstr().c_str(), WiFi.RSSI());
+}
+
+static void streakReset() {
+  failStreak = 0;
+  streakRejoins = 0;
+  rejoinJustDone = false;
+  fixedByRejoin = false;
 }
 
 // A beat got through. Uploads the open record, if any, and clears it; on a
 // failed upload it stays in NVS -- end included -- and the next beat retries.
 static void outageOnSuccess(uint32_t beatTs) {
-  if (!outagePending || beatTs < 1600000000) return;
+  if (beatTs < 1600000000) return;
+  if (!outagePending) {
+    streakReset();
+    return;
+  }
   incPrefs.begin("inc", false);
   uint32_t start = incPrefs.getUInt("os", 0);
   uint32_t end = incPrefs.getUInt("oe", 0);
@@ -428,35 +575,52 @@ static void outageOnSuccess(uint32_t beatTs) {
   String detail = incPrefs.getString("od", "");
   String reset = incPrefs.getString("or", "");
   int rssi = incPrefs.getInt("orr", 0);
+  String extra = incPrefs.getString("ox", "");
   incPrefs.end();
 
   uint32_t dur = end > start ? end - start : 0;
   // The same test the watchdog applies (age > limit), so a gap is in the
   // statistics exactly when it would have raised an alert.
-  if (dur > OUTAGE_MIN_S && start) {
+  bool isOutage = dur > OUTAGE_MIN_S && start;
+  bool isBlip = !isOutage && start && failStreak >= BLIP_MIN_FAILS;
+  if (isOutage || isBlip) {
     String body = "{\"start\":" + String(start);
     body += ",\"end\":" + String(end);
     body += ",\"dur\":" + String(dur);
-    body += ",\"active\":false";
+    if (isOutage) body += ",\"active\":false";
     body += ",\"cause\":\"" + cause + "\"";
     if (detail.length()) body += ",\"detail\":\"" + jsonEscape(detail) + "\"";
     if (reset.length()) body += ",\"reset\":\"" + jsonEscape(reset) + "\"";
     if (rssi) body += ",\"rssi\":" + String(rssi);
+    body += extra;
+    if (failStreak) {
+      body += ",\"fails\":" + String(failStreak);
+      body += ",\"rejoins\":" + String(streakRejoins);
+      if (fixedByRejoin) body += ",\"fixedBy\":\"rejoin\"";
+    }
     body += ",\"fw\":" + String(FW_VERSION_CODE);
     body += "}";
-    if (!rtdb("PATCH", "/outages/" + me.id + "/" + String(start) + ".json",
-              body)) {
-      logLine("outage upload FAILED: %s", lastError.c_str());
+    // PATCH for an outage, to merge with the watchdog's half of the record.
+    String path = String(isOutage ? "/outages/" : "/blips/") + me.id + "/" +
+                  String(start) + ".json";
+    if (!rtdb(isOutage ? "PATCH" : "PUT", path, body)) {
+      logLine("%s upload FAILED: %s", isOutage ? "outage" : "blip",
+              lastError.c_str());
       return;
     }
-    logLine("outage recorded: %s %lus", cause.c_str(), (unsigned long)dur);
+    logLine("%s recorded: %s %lus, %lu fails, %lu rejoins%s",
+            isOutage ? "outage" : "blip", cause.c_str(), (unsigned long)dur,
+            (unsigned long)failStreak, (unsigned long)streakRejoins,
+            fixedByRejoin ? ", fixed by rejoin" : "");
   }
 
   incPrefs.begin("inc", false);
-  for (const char *k : {"os", "oe", "oc", "od", "or", "orr"}) incPrefs.remove(k);
+  for (const char *k : {"os", "oe", "oc", "od", "or", "orr", "ox"})
+    incPrefs.remove(k);
   incPrefs.end();
   outagePending = false;
   outageCause = "";
+  streakReset();
 }
 
 // ---- http -------------------------------------------------------------
@@ -468,8 +632,12 @@ static void handleRoot() {
   if (me.note.length()) b += "note: " + me.note + "\n";
   b += siteWifiStatus();
   b += "uptime: " + String(millis() / 1000) + "s\n";
-  b += "free heap: " + String(ESP.getFreeHeap()) + "\n\n";
+  b += "free heap: " + String(ESP.getFreeHeap()) + ", largest block " +
+       String(ESP.getMaxAllocHeap()) + "\n\n";
   b += "publishes ok: " + String(publishOk) + ", failed: " + String(publishFail) + "\n";
+  if (failStreak)
+    b += "failing now: " + String(failStreak) + " in a row, " +
+         String(streakRejoins) + " rejoins\n";
   b += "last error: " + lastError + "\n";
   if (outagePending) b += "outage open: " + outageCause + " (not yet uploaded)\n";
   b += "last reset: " + String(resetReasonName()) + "\n";
@@ -595,9 +763,12 @@ void loop() {
   nextPublish = millis() + PUBLISH_INTERVAL_MS;
 
   uint32_t beatTs;
+  bool afterRejoin = rejoinJustDone;
+  rejoinJustDone = false;
   if (publishBeat(beatTs)) {
     publishOk++;
     lastCycleOk = true;
+    if (afterRejoin) fixedByRejoin = true;
     // A publish got through, so this image works: commit it and cancel the
     // rollback that would otherwise revert it on the next boot.
     otaMarkRunningFirmwareGood();
@@ -607,9 +778,15 @@ void loop() {
     lastBeatRssi = WiFi.RSSI();
   } else {
     publishFail++;
+    failStreak++;
     lastCycleOk = false;
     logLine("publish FAILED: %s", lastError.c_str());
     outageOnFailure();
+    // Only while still associated: off WiFi, the core is already reconnecting.
+    if (failStreak % REJOIN_AFTER_FAILS == 0 && WiFi.status() == WL_CONNECTED) {
+      wifiRejoin();
+      if (rejoinJustDone) nextPublish = millis();  // retry at once
+    }
   }
 
   if ((int32_t)(millis() - nextPoll) >= 0) {
