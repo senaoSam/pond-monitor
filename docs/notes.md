@@ -53,7 +53,7 @@ alerts/pond-site/
 outages/A01/
     <start>: { start, end, dur, active,              # 共用
                cause, detail, reset, rssi, fw,       # 心跳板自己寫
-               heap, maxBlock, bssid, stage,         # h12 起：第一次失敗當下
+               heap, maxBlock, bssid, rtdbIp, stage, # h12 起：第一次失敗當下
                tcpMs, tlsErr, fails, rejoins, fixedBy,
                detectedAt, reason }                  # watchdog 寫
                                           # 每次停跳一筆，不覆寫，給統計用
@@ -92,6 +92,7 @@ h12 起，板子沒重開、跑著跑著送不出去時，多記這些（用來�
 |---|---|
 | `heap` / `maxBlock` | 第一次失敗時的可用記憶體 / 最大連續區塊；TLS 交握要一大塊，開機久了可能碎掉 |
 | `bssid` | 連的是哪一台基地台（`20260501` 有兩台同名） |
+| `rtdbIp` | h13 起：當時 Firebase 網址解析到的 IP。Firebase 對所有人都是同一個 anycast 位址（12-20 是 `35.186.236.207`），不一樣就是 DNS 快取或路由器 DNS 出錯 |
 | `stage` | `cloud` 時斷在哪：`tcp` 連 TCP 都不通、`tls` TCP 通但交握失敗、`http` 連上但請求失敗 |
 | `tcpMs` | 自己再試一次純 TCP 花多久：幾毫秒就失敗＝板子沒 socket 或被拒；約 5000＝封包沒回應 |
 | `tlsErr` | mbedtls 錯誤碼；`-0x0001` 是連線失敗或 15 秒交握上限用完 |

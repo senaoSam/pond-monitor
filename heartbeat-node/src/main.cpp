@@ -45,10 +45,10 @@ static void siteWifiWaitTick();
 
 // ---- configuration ----------------------------------------------------
 static const char *FW_GROUP = "heartbeat";
-static const char *FW_VERSION = "h12-2026.12.20";
+static const char *FW_VERSION = "h13-2026.12.20";
 // Monotonic; /firmware/<group>/version is compared against this. Bump on
 // every release.
-static const uint32_t FW_VERSION_CODE = 12;
+static const uint32_t FW_VERSION_CODE = 13;
 
 // The onboard RGB. GPIO48 on the DevKitC-1 v1.0 layout these boards follow;
 // v1.1 boards moved it to GPIO38, so a dark LED on a new batch means look here
@@ -337,6 +337,11 @@ static void incidentReport() {
 //   heap, maxBlock  free heap and its largest block; a TLS handshake needs
 //                   a large one, and a long uptime can fragment it away
 //   bssid           which access point: two share the name 20260501
+//   rtdbIp          the address RTDB_HOST resolved to, from the same cache
+//                   the failed call used. Firebase answers on one anycast
+//                   address (35.186.236.207 on 12-20) for everyone, so a
+//                   different one here means a stale or wrong DNS answer
+//                   rather than one bad Google server
 //   stage           where the connection broke, when DNS answered:
 //                     tcp   no TCP to RTDB either; tcpMs says how fast it
 //                           failed -- at once is the board out of sockets
@@ -511,6 +516,7 @@ static void outageOnFailure() {
       detail = "DNS 查詢失敗";
     } else {
       cause = "cloud";
+      extra += ",\"rtdbIp\":\"" + ip.toString() + "\"";
       cloudStage(ip, detail, extra);
     }
   }
